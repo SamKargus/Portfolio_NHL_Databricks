@@ -180,12 +180,13 @@ Run each script as a Databricks notebook or job. `spark` is assumed to be availa
 **Step 1 — Bronze ingestion**
 
 ```python
-# In batch_bronze.py, set your date range:
-START_DATE = date(1917, 12, 1)
+# In batch_bronze.py, each run scans the last LOOKBACK_DAYS:
+LOOKBACK_DAYS = 7
 END_DATE   = date.today()
+START_DATE = END_DATE - timedelta(days=LOOKBACK_DAYS)
 ```
 
-Then run `batch_bronze.py`. On the first run this will take several hours to backfill the full history. Subsequent runs only process new games.
+Then run `batch_bronze.py`. The full history has already been backfilled, so each run only checks the past week for newly finished games, and games already in bronze are skipped. To backfill from scratch (or to catch up after the job hasn't run for more than a week), set `START_DATE = date(1917, 12, 1)` or raise `LOOKBACK_DAYS` for one run. A full backfill takes several hours.
 
 **Step 2 — Silver transformation**
 

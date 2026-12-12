@@ -185,9 +185,14 @@ def get_all_game_ids(start: date, end: date) -> list:
 # Main execution
 # ----------------------------------------------------------------------
 if __name__ == "__main__":
-    # ----- Set your desired date range -----
-    START_DATE = date(1916, 1, 1)
+    # ----- Date range -----
+    # The full history is already backfilled, so each run only scans the last
+    # LOOKBACK_DAYS. Games already in bronze are skipped below, so overlapping
+    # runs are harmless. If the job misses more than LOOKBACK_DAYS, raise it
+    # for one run (or set START_DATE = date(1916, 1, 1) to rescan everything).
+    LOOKBACK_DAYS = 7
     END_DATE   = date.today()
+    START_DATE = END_DATE - timedelta(days=LOOKBACK_DAYS)
 
     logger.info(f"Collecting game IDs from {START_DATE} to {END_DATE}")
     all_games = list(dict.fromkeys(get_all_game_ids(START_DATE, END_DATE)))
