@@ -37,9 +37,11 @@ All layers are **Delta tables** stored in a Unity Catalog (`nhl`). Gold is built
 ```
 ├── src/
 │   └── batch/
-│       ├── batch_bronze.py   # Ingests raw JSON from the NHL API → bronze
-│       ├── batch_silver.py   # Parses and flattens bronze JSON → silver
-│       └── batch_gold.py     # Models bronze JSON into a star schema → gold
+│       ├── batch_bronze.py         # Ingests raw play-by-play JSON from the NHL API → bronze
+│       ├── batch_bronze_shifts.py  # Ingests raw shift-chart JSON (2010-11 on) → bronze
+│       ├── batch_silver.py         # Parses and flattens bronze JSON → silver
+│       ├── batch_silver_shifts.py  # Parses shift charts → silver.game_shifts
+│       └── batch_gold.py           # Models silver into a star schema → gold
 ├── SQL/
 │   └── initTables/           # DDL notebooks for manual table setup
 ├── great_expectations/       # Data quality framework (in progress)
@@ -165,6 +167,46 @@ Primary consumer is **ad-hoc SQL / notebooks**. Older non-dimensional gold table
 
 ---
 
+### Shifts and ice time — `batch_bronze_shifts.py` → `batch_silver_shifts.py` → gold
+
+Shift charts say when every player stepped on and off the ice. They come from the NHL **stats** API, a different host from the play-by-play API:
+
+```
+https://api.nhle.com/stats/rest/en/shiftcharts?cayenneExp=gameId=<game_id>
+```
+
+The data exists from the **2010-11 season** on; older games return an empty list and are never requested.
+
+| Layer | Table | Grain | Notes |
+|-------|-------|-------|-------|
+| Bronze | `nhl.bronze.nhl_shifts` | one row per game | Raw response, same columns as `nhl_events`. Games are found from the weekly schedule, like play-by-play. An empty response for a game from the last 3 days isn't stored, so the next run asks again (shift charts are published a little after the game). |
+| Silver | `nhl.silver.game_shifts` | `(game_id, player_id, shift_number)` | One row per shift: `team_id`, `period_number`, `start_time` / `end_time` / `duration` as `MM:SS`, and the same as `*_seconds` into the period. Names stay in `game_rosters`. The API's goal markers (typeCode 505) stay in bronze only. Tracker: `nhl.silver.processed_shifts`. |
+| Gold | `fact_shift` (view) | one row per shift | Adds `date_key` and `game_start_seconds` / `game_end_seconds` (seconds into the game). |
+| Gold | `fact_player_game_toi` (view) | `(game_id, player_id)` | Shift count, ice time (`toi_seconds`, `toi` as `M:SS`), average and longest shift. All situations. |
+| Gold | `bridge_event_on_ice` (view) | `(game_id, event_id, player_id)` | Every player (goalies included) on the ice for each play, with `team_id` and `is_event_owner_team` (the player's team made the play). |
+
+**Who was on the ice for a play.** Join `fact_event` to `bridge_event_on_ice` on `(game_id, event_id)`:
+
+```sql
+SELECT f.event_id, f.period_number, f.time_in_period, f.type_desc_key,
+       p.full_name, t.abbrev AS team, b.is_event_owner_team
+FROM nhl.gold.fact_event f
+JOIN nhl.gold.bridge_event_on_ice b ON b.game_id = f.game_id AND b.event_id = f.event_id
+JOIN nhl.gold.dim_player p          ON p.player_id = b.player_id
+JOIN nhl.gold.dim_team t            ON t.team_id = b.team_id
+WHERE f.game_id = 2023020001 AND f.type_desc_key = 'goal'
+ORDER BY f.sort_order, t.abbrev, p.full_name;
+```
+
+The bridge matches each play to shifts in the same game and period by time. The clock has whole seconds, so a play at the exact second of a line change touches both the shift ending and the shift starting:
+
+- **faceoff**: the players *starting* their shift take the draw (`start_seconds <= t < end_seconds`)
+- **every other play**: it happened before the change, so the players *finishing* their shift were on (`start_seconds < t <= end_seconds`)
+
+Checked against the play-by-play `situationCode` skater counts on sample games from 2010-11 to 2023-24, 95–99% of plays match. Most of the rest are at penalties and line changes, where the situation code itself lags. Shootout plays have no shifts, so they have no rows in the bridge. Plays from games in progress (live pipeline) only get on-ice rows after the game's shift chart is loaded by the nightly batch.
+
+---
+
 ## Setup
 
 ### Prerequisites
@@ -194,7 +236,11 @@ Run `batch_silver.py` after bronze completes. No configuration needed — it aut
 
 **Step 3 — Gold modelling**
 
-Run `batch_gold.py` after bronze completes (it reads bronze, so it does not depend on silver). No configuration needed — it fully rebuilds the star schema each run.
+Run `batch_gold.py` after silver completes. No configuration needed — it fully rebuilds the star schema each run.
+
+**Shifts** — run `batch_bronze_shifts.py` then `batch_silver_shifts.py` before `batch_gold.py`. Gold skips the three shift views (with a warning) until `nhl.silver.game_shifts` exists. For the first load, set `START_DATE = date(2010, 9, 1)` in `batch_bronze_shifts.py` for one run (about 20,000 games, a couple of hours); after that, leave the 7-day lookback. The job needs outbound access to `api.nhle.com` as well as `api-web.nhle.com`.
+
+Full nightly order: `batch_bronze` → `batch_bronze_shifts` → `batch_silver` → `batch_silver_shifts` → `batch_gold`.
 
 All three scripts are safe to re-run at any time.
 

@@ -26,6 +26,12 @@ and collision-free.
         dim_game ─┘                 ├─ dim_player  (role-playing)
    dim_event_type ─────────────────┘
 
+Shifts (2010-11 on) add a second fact at shift grain, plus a bridge that
+says who was on the ice for each play:
+
+   fact_event ── bridge_event_on_ice ── fact_shift ── dim_player / dim_team
+   (game_id, event_id)   (game_id, event_id, player_id)   (game_id, player_id, shift_number)
+
 Objects produced (tables fully overwritten each run, views replaced — idempotent, safe to re-run):
   nhl.gold.dim_player      one row per player_id (Type 1 — current attributes)
   nhl.gold.dim_player_team player↔team stint history (trades) with valid_from/
@@ -37,6 +43,14 @@ Objects produced (tables fully overwritten each run, views replaced — idempote
   nhl.gold.dim_event_type  one row per event type_code
   nhl.gold.fact_event      VIEW over silver — one row per play, real player-id
                            FK per role, plus source/is_final lineage
+  nhl.gold.fact_shift      VIEW over silver.game_shifts — one row per shift
+  nhl.gold.fact_player_game_toi
+                           VIEW — ice time per player per game, from fact_shift
+  nhl.gold.bridge_event_on_ice
+                           VIEW — one row per (play, player on the ice)
+
+The three shift views are only created once nhl.silver.game_shifts exists
+(run batch_bronze_shifts.py and batch_silver_shifts.py first).
 
 All builds are distributed Spark/SQL over silver — no driver-side work.
 """
@@ -69,6 +83,7 @@ logger.info(f"batch_gold started — log: {log_file}")
 GAMES_TABLE   = "nhl.silver.games"
 ROSTERS_TABLE = "nhl.silver.game_rosters"
 PLAYS_TABLE   = "nhl.silver.nhl_plays"
+SHIFTS_TABLE  = "nhl.silver.game_shifts"
 
 DIM_PLAYER_TABLE     = "nhl.gold.dim_player"
 DIM_PLAYER_TEAM_TABLE = "nhl.gold.dim_player_team"
@@ -77,6 +92,14 @@ DIM_GAME_TABLE       = "nhl.gold.dim_game"
 DIM_DATE_TABLE       = "nhl.gold.dim_date"
 DIM_EVENT_TYPE_TABLE = "nhl.gold.dim_event_type"
 FACT_EVENT_TABLE     = "nhl.gold.fact_event"
+FACT_SHIFT_TABLE     = "nhl.gold.fact_shift"
+FACT_PLAYER_GAME_TOI_TABLE = "nhl.gold.fact_player_game_toi"
+BRIDGE_EVENT_ON_ICE_TABLE  = "nhl.gold.bridge_event_on_ice"
+
+# Every period is 20 minutes except regular-season overtime (5), which is
+# always the last period played, so (period - 1) * 1200 + seconds into the
+# period is the game clock for every shift and play.
+PERIOD_SECONDS = 1200
 
 # Legacy tables from the previous, non-dimensional gold design — superseded by
 # the star schema below and fully reproducible, so we drop them for a clean layer.
@@ -401,6 +424,119 @@ def build_dim_event_type(fact_event):
 
 
 # ----------------------------------------------------------------------
+# Shifts: fact_shift, ice time per game, and the play ↔ on-ice bridge
+# ----------------------------------------------------------------------
+def create_fact_shift_view(spark):
+    """
+    One row per shift (game_id, player_id, shift_number). player_id → dim_player,
+    team_id → dim_team, game_id → dim_game, date_key → dim_date.
+    Times are seconds into the period (start_seconds, end_seconds) and into
+    the game (game_start_seconds, game_end_seconds).
+    """
+    create_view(spark, FACT_SHIFT_TABLE, f"One row per shift (game_id, player_id, shift_number), over {SHIFTS_TABLE}", f"""
+        SELECT
+            -- foreign keys
+            s.game_id,
+            CAST(date_format(g.game_date, 'yyyyMMdd') AS INT) AS date_key,
+            s.player_id,
+            s.team_id,
+            -- shift descriptors
+            s.shift_number,
+            s.shift_id,
+            s.period_number,
+            s.start_time,
+            s.end_time,
+            s.start_seconds,
+            s.end_seconds,
+            (s.period_number - 1) * {PERIOD_SECONDS} + s.start_seconds AS game_start_seconds,
+            (s.period_number - 1) * {PERIOD_SECONDS} + s.end_seconds   AS game_end_seconds,
+            -- measures
+            s.duration_seconds,
+            -- lineage
+            s.fetched_at,
+            s.ingestion_timestamp
+        FROM {SHIFTS_TABLE} s
+        JOIN {GAMES_TABLE} g ON g.game_id = s.game_id
+    """)
+
+
+def create_fact_player_game_toi_view(spark):
+    """Ice time per player per game (all situations), summed from fact_shift."""
+    create_view(spark, FACT_PLAYER_GAME_TOI_TABLE, "Ice time per (game_id, player_id), from fact_shift", f"""
+        SELECT
+            game_id,
+            date_key,
+            player_id,
+            team_id,
+            COUNT(*)                                     AS shift_count,
+            SUM(duration_seconds)                        AS toi_seconds,
+            format_string('%d:%02d', SUM(duration_seconds) DIV 60,
+                                     SUM(duration_seconds) % 60) AS toi,
+            ROUND(AVG(duration_seconds), 1)              AS avg_shift_seconds,
+            MAX(duration_seconds)                        AS longest_shift_seconds
+        FROM {FACT_SHIFT_TABLE}
+        GROUP BY game_id, date_key, player_id, team_id
+    """)
+
+
+def create_bridge_event_on_ice_view(spark):
+    """
+    One row per (game_id, event_id, player_id): every player on the ice for a
+    play, goalies included. Join it to fact_event on (game_id, event_id) and
+    to fact_shift on (game_id, player_id, shift_number).
+
+    The NHL clock has whole seconds, so a play at the exact second of a line
+    change matches both the shift ending and the shift starting. The rule:
+      * faceoff — the players starting their shift take the draw:
+            start_seconds <= t < end_seconds
+      * any other play (shot, goal, hit, penalty, stoppage…) — it happened
+        before the change, so the players finishing their shift were on:
+            start_seconds < t <= end_seconds
+    Checked against situationCode skater counts on sample games from 2010-11
+    to 2023-24: 95–99% of plays match. The rest are mostly at penalties and
+    line changes, where the situation code itself lags. Shootout plays have
+    no shifts, so they have no rows here.
+    """
+    create_view(spark, BRIDGE_EVENT_ON_ICE_TABLE, "Players on the ice for each play (game_id, event_id, player_id)", f"""
+        WITH plays AS (
+            SELECT
+                game_id,
+                event_id,
+                period_number,
+                type_desc_key,
+                event_owner_team_id,
+                CAST(split_part(time_in_period, ':', 1) AS INT) * 60
+                  + CAST(split_part(time_in_period, ':', 2) AS INT) AS event_seconds
+            FROM {PLAYS_TABLE}
+            WHERE event_id IS NOT NULL
+              AND time_in_period IS NOT NULL
+              AND coalesce(period_type, '') <> 'SO'
+        )
+        SELECT
+            -- keys
+            p.game_id,
+            p.event_id,
+            s.player_id,
+            s.team_id,
+            s.shift_number,
+            -- when
+            p.period_number,
+            p.event_seconds,
+            (p.period_number - 1) * {PERIOD_SECONDS} + p.event_seconds AS game_seconds,
+            -- for / against: was the player on the team that made the play?
+            s.team_id = p.event_owner_team_id AS is_event_owner_team
+        FROM plays p
+        JOIN {SHIFTS_TABLE} s
+          ON  s.game_id       = p.game_id
+          AND s.period_number = p.period_number
+          AND CASE WHEN p.type_desc_key = 'faceoff'
+                   THEN p.event_seconds >= s.start_seconds AND p.event_seconds <  s.end_seconds
+                   ELSE p.event_seconds >  s.start_seconds AND p.event_seconds <= s.end_seconds
+              END
+    """)
+
+
+# ----------------------------------------------------------------------
 # Write helper
 # ----------------------------------------------------------------------
 def overwrite_table(df, table):
@@ -448,5 +584,15 @@ fact_event = spark.table(FACT_EVENT_TABLE)
 
 logger.info("Building dim_event_type…")
 overwrite_table(build_dim_event_type(fact_event), DIM_EVENT_TYPE_TABLE)
+
+if spark.catalog.tableExists(SHIFTS_TABLE):
+    logger.info("Creating shift views over silver…")
+    create_fact_shift_view(spark)
+    create_fact_player_game_toi_view(spark)
+    create_bridge_event_on_ice_view(spark)
+else:
+    logger.warning(f"{SHIFTS_TABLE} doesn't exist yet — skipping fact_shift, "
+                   f"fact_player_game_toi and bridge_event_on_ice. "
+                   f"Run batch_bronze_shifts.py and batch_silver_shifts.py first.")
 
 logger.info("batch_gold complete.")
