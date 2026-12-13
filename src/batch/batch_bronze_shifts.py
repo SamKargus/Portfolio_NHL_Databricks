@@ -210,6 +210,7 @@ if __name__ == "__main__":
     LOOKBACK_DAYS = 7
     END_DATE   = date.today()
     START_DATE = END_DATE - timedelta(days=LOOKBACK_DAYS)
+    # START_DATE = date(2009,9,1)
 
     logger.info(f"Collecting game IDs from {START_DATE} to {END_DATE}")
     all_games = get_all_games(START_DATE, END_DATE)
