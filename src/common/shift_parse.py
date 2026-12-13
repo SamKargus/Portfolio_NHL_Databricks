@@ -1,5 +1,8 @@
 """
-Silver parsing for NHL shift charts, used by src/batch/batch_silver_shifts.py.
+Silver parsing for NHL shift charts, shared by the nightly batch
+(src/batch/batch_silver_shifts.py) and the live pipeline
+(src/live/live_pipeline.py), so a shift chart becomes silver rows through the
+same code whichever path it arrives on.
 
 Source: https://api.nhle.com/stats/rest/en/shiftcharts?cayenneExp=gameId=<id>
 (the NHL stats API, a different host from api-web.nhle.com). It returns
@@ -87,10 +90,28 @@ SHIFTS_SCHEMA = StructType([
     StructField("end_seconds",         IntegerType()),
     StructField("duration_seconds",    IntegerType()),
     StructField("detail_code",         IntegerType()),
-    StructField("source",              StringType()),    # 'batch'
+    StructField("source",              StringType()),    # 'batch' (final) or 'live' (game in progress)
     StructField("fetched_at",          TimestampType()), # when the API was called (bronze row)
     StructField("ingestion_timestamp", TimestampType()), # when silver was written
 ])
+
+
+def create_shifts_table(spark) -> None:
+    """
+    Create nhl.silver.game_shifts if it doesn't exist. Both writers call this,
+    so whichever runs first makes the table. Clustered on game_id like the
+    other silver tables: the per-game replaceWhere (batch and live) and the
+    gold on-ice join both filter or join on it.
+    """
+    cols = ",\n        ".join(
+        f"{f.name} {f.dataType.simpleString().upper()}" for f in SHIFTS_SCHEMA.fields
+    )
+    spark.sql(f"""
+        CREATE TABLE IF NOT EXISTS {SHIFTS_TABLE} (
+        {cols}
+        ) USING DELTA
+        CLUSTER BY (game_id)
+    """)
 
 
 def parse_shifts(game_id: int, entries: list, fetched_at: datetime,

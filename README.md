@@ -203,7 +203,9 @@ The bridge matches each play to shifts in the same game and period by time. The 
 - **faceoff**: the players *starting* their shift take the draw (`start_seconds <= t < end_seconds`)
 - **every other play**: it happened before the change, so the players *finishing* their shift were on (`start_seconds < t <= end_seconds`)
 
-Checked against the play-by-play `situationCode` skater counts on sample games from 2010-11 to 2023-24, 95–99% of plays match. Most of the rest are at penalties and line changes, where the situation code itself lags. Shootout plays have no shifts, so they have no rows in the bridge. Plays from games in progress (live pipeline) only get on-ice rows after the game's shift chart is loaded by the nightly batch.
+Checked against the play-by-play `situationCode` skater counts on sample games from 2010-11 to 2023-24, 95–99% of plays match. Most of the rest are at penalties and line changes, where the situation code itself lags. Shootout plays have no shifts, so they have no rows in the bridge.
+
+**Live games.** The live poller (`src/live/live_poller.py`) also polls each game's shift chart, every 60 seconds and for 20 minutes after the game is final. It writes a snapshot to `/Volumes/nhl/bronze/shifts_live_landing/<game_id>/` whenever the chart changes. The live pipeline (`src/live/live_pipeline.py`) loads these with Auto Loader into `nhl.bronze.nhl_shifts_live_raw`. A sink then replaces the game's `source = 'live'` rows in `nhl.silver.game_shifts` with the newest snapshot, using the same parser as the batch job. The gold shift views read silver, so `fact_shift`, `fact_player_game_toi` and `bridge_event_on_ice` cover games in progress. A shift only appears once the NHL publishes it, so the newest plays can briefly have no on-ice rows. When `batch_silver_shifts` loads the finished game, its rows replace the live ones, and the live sink leaves that game alone from then on.
 
 ---
 

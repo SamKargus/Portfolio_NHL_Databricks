@@ -25,7 +25,7 @@ sys.path.insert(0, str(next(
 )))
 from shift_parse import (  # noqa: E402
     SHIFTS_TABLE, SHIFTS_SCHEMA, SHIFT_TYPE_CODE,
-    parse_shifts, game_id_from_source, is_silver_game_id,
+    parse_shifts, game_id_from_source, is_silver_game_id, create_shifts_table,
 )
 
 # ----------------------------------------------------------------------
@@ -107,19 +107,7 @@ def validate_response(game_id: int, data: dict) -> None:
 # ----------------------------------------------------------------------
 spark.sql("CREATE SCHEMA IF NOT EXISTS nhl.silver")
 
-
-def _ddl(schema: StructType) -> str:
-    return ",\n        ".join(f"{f.name} {f.dataType.simpleString().upper()}" for f in schema.fields)
-
-
-# Clustered on game_id like the other silver tables: the per-game replaceWhere
-# and the gold on-ice join both filter or join on it.
-spark.sql(f"""
-    CREATE TABLE IF NOT EXISTS {SHIFTS_TABLE} (
-        {_ddl(SHIFTS_SCHEMA)}
-    ) USING DELTA
-    CLUSTER BY (game_id)
-""")
+create_shifts_table(spark)
 
 PROCESSED_SCHEMA = StructType([
     StructField("bronze_event_id", LongType()),
